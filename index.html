@@ -1,0 +1,283 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Mão e Formas</title>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box}
+  html,body{width:100%;height:100%;overflow:hidden;background:#dfeef2;font-family:'Segoe UI',sans-serif;touch-action:none;user-select:none}
+  #game{position:fixed;inset:0;width:100%;height:100%;display:block}
+  #cam{position:fixed;left:0;bottom:0;width:160px;height:120px;opacity:.01;pointer-events:none;z-index:-1}
+  #prev{position:fixed;right:10px;bottom:10px;width:200px;height:150px;border-radius:12px;border:2px solid #fff;display:none;z-index:3}
+  .hud{position:fixed;top:10px;left:12px;right:12px;display:flex;justify-content:space-between;align-items:center;gap:8px;color:#2f4858;font-weight:600;font-size:16px;z-index:3;pointer-events:none}
+  .pill{background:rgba(255,255,255,.8);padding:6px 14px;border-radius:30px}
+  .hud button{pointer-events:auto;background:rgba(255,255,255,.8);color:#2f4858;padding:6px 12px;font-size:16px}
+  #status{position:fixed;left:50%;bottom:12px;transform:translateX(-50%);z-index:3;background:rgba(255,255,255,.85);color:#2f4858;padding:7px 18px;border-radius:30px;font-size:15px;font-weight:600;pointer-events:none;white-space:nowrap}
+  .overlay{position:fixed;inset:0;background:#dfeef2;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;text-align:center;padding:20px;color:#2f4858;z-index:5}
+  .overlay h1{font-size:28px}.overlay p{max-width:560px;line-height:1.55;font-size:15px}
+  button{background:#f5a65b;border:none;border-radius:40px;padding:12px 28px;font-size:17px;font-weight:700;color:#fff;cursor:pointer}
+  button:disabled{opacity:.6}
+  #rotate{display:none;z-index:9}
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<video id="cam" autoplay playsinline muted></video>
+<canvas id="prev" width="200" height="150"></canvas>
+
+<div class="hud">
+  <span class="pill">🧩 Rodadas: <span id="rounds">0</span></span>
+  <span style="display:flex;gap:8px;align-items:center"><span class="pill" id="hand" style="font-size:20px">👀</span><button id="eye" title="Ver câmera (V)">👁️</button></span>
+</div>
+<div id="status"></div>
+
+<div class="overlay" id="start">
+  <h1>🖐️ Mão e Formas</h1>
+  <p>Mova sua <b>mão aberta</b> para guiar a mão do jogo.<br>
+  <b>Feche a mão</b> sobre uma forma para pegá-la e <b>abra</b> para soltar.<br>
+  Leve cada forma para o seu lugar: ⬛ quadrado, 🔺 triângulo, ❌ X e ⚫ bolinha.<br>
+  Sem tempo e sem erro: se soltar no lugar errado, a forma volta sozinha.<br>
+  <small>No PC também dá para usar o mouse (clique = fechar a mão). No celular, deixe na horizontal.</small></p>
+  <button id="go">Começar</button>
+  <p id="msg" style="font-size:13px"></p>
+</div>
+<div class="overlay" id="rotate"><h1 style="font-size:60px">📱↻</h1><p>Gire o celular para a <b>horizontal</b> para jogar</p></div>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4/hands.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils@0.3/camera_utils.js" crossorigin="anonymous"></script>
+<script>
+const $ = id => document.getElementById(id);
+const cv = $('game'), ctx = cv.getContext('2d'), video = $('cam'), prev = $('prev'), pctx = prev.getContext('2d');
+const IS_MOBILE = matchMedia('(pointer:coarse)').matches;
+const GW = 800, GH = 450;                  // mundo lógico
+let W, H, K = 1, OX = 0, OY = 0, running = false, camOK = false;
+
+function resize(){
+  const d = Math.min(devicePixelRatio || 1, 2);
+  W = innerWidth; H = innerHeight;
+  cv.width = W*d; cv.height = H*d; ctx.setTransform(d,0,0,d,0,0);
+  K = Math.min(W/GW, H/GH); OX = (W - GW*K)/2; OY = (H - GH*K)/2;
+  $('rotate').style.display = (IS_MOBILE && H > W) ? 'flex' : 'none';
+}
+addEventListener('resize', resize);
+addEventListener('orientationchange', () => setTimeout(resize, 250));
+resize();
+const blocked = () => IS_MOBILE && H > W;
+
+// ---------- MÃO (MediaPipe) ----------
+let handState = 'none', ratio = 0, lastSeen = 0, lastResult = 0, showPrev = false;
+let tx = GW/2, ty = GH/2;                  // alvo da mão no mundo
+function togglePrev(){ showPrev = !showPrev; prev.style.display = showPrev ? 'block' : 'none'; }
+$('eye').addEventListener('click', togglePrev);
+addEventListener('keydown', e => { if (e.code === 'KeyV') togglePrev(); });
+
+function openness(lm){
+  const d = (a,b) => Math.hypot(a.x-b.x, a.y-b.y), w = lm[0]; let r = 0;
+  [[8,5],[12,9],[16,13],[20,17]].forEach(([t,m]) => r += d(lm[t],w) / Math.max(d(lm[m],w), 1e-4));
+  return r/4;
+}
+function onHands(res){
+  const now = performance.now(); lastResult = now;
+  const lm = res.multiHandLandmarks && res.multiHandLandmarks[0];
+  if (lm){
+    lastSeen = now; ratio = openness(lm);
+    if (ratio > 1.55) handState = 'open';
+    else if (ratio < 1.3) handState = 'closed';
+    else if (handState === 'none') handState = ratio > 1.42 ? 'open' : 'closed';
+    // centro da palma (estável mesmo com a mão fechada), espelhado, usando 76% central da câmera
+    let px = 0, py = 0; [0,5,9,13,17].forEach(i => { px += lm[i].x; py += lm[i].y; }); px /= 5; py /= 5;
+    tx = Math.max(0, Math.min(1, ((1-px) - .12) / .76)) * GW;
+    ty = Math.max(0, Math.min(1, (py - .12) / .76)) * GH;
+  } else if (now - lastSeen > 350){ handState = 'none'; ratio = 0; }
+  if (showPrev){
+    pctx.save(); pctx.scale(-1,1); pctx.drawImage(video, -prev.width, 0, prev.width, prev.height); pctx.restore();
+    if (lm){ pctx.fillStyle = handState === 'open' ? '#7ddc7d' : '#ff7b7b';
+      for (const p of lm){ pctx.beginPath(); pctx.arc((1-p.x)*prev.width, p.y*prev.height, 3, 0, 7); pctx.fill(); } }
+    pctx.fillStyle = '#fff'; pctx.font = '12px sans-serif'; pctx.fillText('abertura: ' + ratio.toFixed(2), 8, 16);
+  }
+}
+const withTimeout = (p, ms, msg) => Promise.race([p, new Promise((_,rej) => setTimeout(() => rej(new Error(msg)), ms))]);
+async function startCamera(){
+  if (typeof Hands === 'undefined' || typeof Camera === 'undefined') throw new Error('bibliotecas não carregaram (sem internet?)');
+  $('msg').textContent = 'Carregando modelo da mão…';
+  const hands = new Hands({ locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4/${f}` });
+  hands.setOptions({ maxNumHands:1, modelComplexity:0, minDetectionConfidence:.6, minTrackingConfidence:.5 });
+  hands.onResults(onHands);
+  await withTimeout(hands.initialize(), 30000, 'modelo demorou demais');
+  $('msg').textContent = 'Permita o acesso à câmera…';
+  const cam = new Camera(video, { onFrame: async () => { await hands.send({image: video}); }, width:640, height:480, facingMode:'user' });
+  await withTimeout(cam.start(), 30000, 'câmera não respondeu');
+}
+
+// ---------- MOUSE / TOQUE (alternativa) ----------
+let ptrActive = 0, ptrDown = false, ptrX = GW/2, ptrY = GH/2;
+function ptrMove(e){ ptrX = (e.clientX - OX)/K; ptrY = (e.clientY - OY)/K; ptrActive = performance.now(); }
+cv.addEventListener('pointermove', ptrMove);
+cv.addEventListener('pointerdown', e => { ptrMove(e); ptrDown = true; });
+addEventListener('pointerup', () => { ptrDown = false; });
+addEventListener('pointercancel', () => { ptrDown = false; });
+
+// ---------- JOGO ----------
+const COLORS = { square:'#f2a65a', triangle:'#7fb7be', cross:'#c9a0dc', circle:'#9bc995' };
+const TYPES = ['square','triangle','cross','circle'];
+const SZ = 32;
+let shapes = [], slots = [], held = null, rounds = 0, doneAt = 0;
+let hx = GW/2, hy = GH/2, hOpen = 1, closedFor = 0, lostFor = 0, state = 'none';
+
+const shuffle = a => { for (let i = a.length-1; i > 0; i--){ const j = Math.floor(Math.random()*(i+1)); [a[i],a[j]] = [a[j],a[i]]; } return a; };
+function newRound(){
+  const L = shuffle([[95,105],[245,150],[105,265],[250,325]]);
+  const R = shuffle([[545,125],[705,125],[545,315],[705,315]]);
+  const t1 = shuffle(TYPES.slice()), t2 = shuffle(TYPES.slice());
+  shapes = t1.map((t,i) => ({ type:t, x:L[i][0], y:L[i][1], hx:L[i][0], hy:L[i][1], placed:false, pulse:0 }));
+  slots  = t2.map((t,i) => ({ type:t, x:R[i][0], y:R[i][1] }));
+  held = null; doneAt = 0;
+}
+newRound();
+
+function path(type, s){
+  ctx.beginPath();
+  if (type === 'square') ctx.rect(-s, -s, 2*s, 2*s);
+  else if (type === 'circle') ctx.arc(0,0,s*1.05,0,Math.PI*2);
+  else if (type === 'triangle'){ ctx.moveTo(0,-s*1.1); ctx.lineTo(s*1.05,s*.85); ctx.lineTo(-s*1.05,s*.85); ctx.closePath(); }
+  else { ctx.moveTo(-s*.85,-s*.85); ctx.lineTo(s*.85,s*.85); ctx.moveTo(s*.85,-s*.85); ctx.lineTo(-s*.85,s*.85); }
+}
+function drawShape(type, x, y, scale, color, slot, glow){
+  ctx.save(); ctx.translate(x,y); ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  const s = SZ*scale;
+  if (slot){
+    path(type, s);
+    if (type === 'cross'){ ctx.strokeStyle = glow ? 'rgba(201,160,220,.8)' : 'rgba(47,72,88,.16)'; ctx.lineWidth = 13; ctx.stroke(); }
+    else { ctx.fillStyle = glow ? 'rgba(255,255,255,.7)' : 'rgba(47,72,88,.08)'; ctx.fill();
+      ctx.setLineDash([8,7]); ctx.strokeStyle = glow ? color : 'rgba(47,72,88,.35)'; ctx.lineWidth = glow ? 4 : 3; ctx.stroke(); }
+  } else {
+    ctx.shadowColor = 'rgba(0,0,0,.18)'; ctx.shadowBlur = glow ? 18 : 6; ctx.shadowOffsetY = 3;
+    path(type, s);
+    if (type === 'cross'){ ctx.strokeStyle = color; ctx.lineWidth = 14; ctx.stroke(); }
+    else { ctx.fillStyle = color; ctx.fill(); }
+  }
+  ctx.restore();
+}
+
+function drawHand(x, y, o, alpha){
+  ctx.save(); ctx.translate(x,y); ctx.globalAlpha = alpha; ctx.lineCap = 'round';
+  const skin = '#f2c6a0', edge = '#c98f66';
+  const fingers = [];
+  for (let i = 0; i < 4; i++){
+    const a = (i-1.5)*.34*(.2 + .8*o), len = 12 + 24*o + (i===1||i===2 ? 4*o : 0);
+    const bx = (i-1.5)*11, by = -12;
+    fingers.push([bx, by, bx + Math.sin(a)*len, by - Math.cos(a)*len]);
+  }
+  const ta = -1.15 + (1-o)*.9, tl = 10 + 16*o;
+  fingers.push([-20, 6, -20 + Math.sin(ta)*tl, 6 - Math.cos(ta)*tl]);
+  for (const [w,c] of [[15,edge],[11,skin]]){
+    ctx.strokeStyle = c; ctx.lineWidth = w;
+    for (const f of fingers){ ctx.beginPath(); ctx.moveTo(f[0],f[1]); ctx.lineTo(f[2],f[3]); ctx.stroke(); }
+  }
+  ctx.fillStyle = skin; ctx.strokeStyle = edge; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.arc(0, 4, 23, 0, Math.PI*2); ctx.fill(); ctx.stroke();
+  ctx.restore();
+}
+
+function inputNow(now){
+  if (now - lastSeen < 500 && handState !== 'none') return { x:tx, y:ty, s:handState };
+  if (now - ptrActive < 2500) return { x:ptrX, y:ptrY, s: ptrDown ? 'closed' : 'open' };
+  return { x:hx, y:hy, s:'none' };
+}
+
+function step(dt, now){
+  const inp = inputNow(now); state = inp.s;
+  if (state !== 'none'){
+    hx += (inp.x - hx) * Math.min(1, dt*14); hy += (inp.y - hy) * Math.min(1, dt*14); lostFor = 0;
+    hOpen += ((state === 'open' ? 1 : 0) - hOpen) * Math.min(1, dt*16);
+  } else lostFor += dt;
+
+  if (state === 'closed') closedFor += dt; else closedFor = 0;
+
+  // pegar: ao fechar a mão sobre uma forma (janela de 0,4 s depois de fechar)
+  if (state === 'closed' && !held && closedFor < .4){
+    let best = null, bd = 58;
+    for (const s of shapes){ if (s.placed) continue; const d = Math.hypot(s.x-hx, s.y-hy); if (d < bd){ bd = d; best = s; } }
+    if (best) held = best;
+  }
+  // soltar: mão aberta ou mão perdida
+  if (held && (state === 'open' || lostFor > .6)){
+    const slot = slots.find(sl => sl.type === held.type);
+    if (Math.hypot(held.x-slot.x, held.y-slot.y) < 62){ held.placed = true; held.pulse = 1; held.x = slot.x; held.y = slot.y; }
+    held = null;
+  }
+
+  for (const s of shapes){
+    if (s === held){ s.x += (hx - s.x) * Math.min(1, dt*22); s.y += (hy - s.y) * Math.min(1, dt*22); }
+    else if (s.placed){ const sl = slots.find(q => q.type === s.type); s.x += (sl.x-s.x)*Math.min(1,dt*14); s.y += (sl.y-s.y)*Math.min(1,dt*14); s.pulse = Math.max(0, s.pulse - dt*1.2); }
+    else { s.x += (s.hx - s.x) * Math.min(1, dt*7); s.y += (s.hy - s.y) * Math.min(1, dt*7); }
+  }
+  if (!doneAt && shapes.every(s => s.placed)){ doneAt = now; rounds++; $('rounds').textContent = rounds; }
+  if (doneAt && now - doneAt > 2600) newRound();
+}
+
+function draw(now){
+  ctx.fillStyle = '#dfeef2'; ctx.fillRect(0,0,W,H);
+  ctx.save(); ctx.translate(OX,OY); ctx.scale(K,K);
+  ctx.fillStyle = '#eaf5f7'; ctx.fillRect(0,0,GW,GH);
+  // áreas
+  ctx.fillStyle = 'rgba(245,166,91,.10)'; ctx.fillRect(0,0,GW*.42,GH);
+  ctx.fillStyle = 'rgba(127,183,190,.14)'; ctx.fillRect(GW*.5,0,GW*.5,GH);
+  ctx.strokeStyle = 'rgba(47,72,88,.12)'; ctx.setLineDash([6,8]); ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(GW*.46,30); ctx.lineTo(GW*.46,GH-30); ctx.stroke(); ctx.setLineDash([]);
+
+  for (const sl of slots) drawShape(sl.type, sl.x, sl.y, 1.12, COLORS[sl.type], true, held && held.type === sl.type);
+  for (const s of shapes){
+    if (s === held) continue;
+    const hover = !held && !s.placed && Math.hypot(s.x-hx, s.y-hy) < 58;
+    drawShape(s.type, s.x, s.y, 1 + .15*s.pulse*Math.sin(s.pulse*Math.PI) + (hover ? .08 : 0), COLORS[s.type], false, hover);
+  }
+  if (held) drawShape(held.type, held.x, held.y, 1.1, COLORS[held.type], false, true);
+
+  drawHand(hx, hy, hOpen, state === 'none' ? .45 : 1);
+
+  if (doneAt){
+    const a = Math.min(1, (now-doneAt)/400);
+    ctx.globalAlpha = a; ctx.fillStyle = 'rgba(255,255,255,.85)';
+    ctx.beginPath(); ctx.roundRect ? ctx.roundRect(GW/2-150, GH/2-40, 300, 80, 40) : ctx.rect(GW/2-150, GH/2-40, 300, 80); ctx.fill();
+    ctx.fillStyle = '#2f4858'; ctx.font = '700 30px Segoe UI, sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText('🎉 Muito bem!', GW/2, GH/2); ctx.globalAlpha = 1;
+  }
+  ctx.restore();
+}
+
+// ---------- LOOP ----------
+let last = performance.now(), hudT = 0;
+function hud(now){
+  $('hand').textContent = state === 'open' ? '🖐️' : state === 'closed' ? '✊' : '👀';
+  let s;
+  if (!camOK) s = 'Sem câmera — mouse/toque: mova e clique para fechar a mão';
+  else if (now - lastResult > 3000) s = '⏳ Aguardando a câmera…';
+  else if (state === 'none') s = '👀 Mostre a mão para a câmera';
+  else s = held ? '✊ Segurando — abra a mão para soltar' : (state === 'closed' ? '✊ Mão fechada' : '🖐️ Mova a mão até uma forma e feche');
+  $('status').textContent = s;
+}
+function loop(now){
+  const dt = Math.min(.033, (now - last)/1000); last = now;
+  if (running && !blocked()){ step(dt, now); if (now - hudT > 150){ hudT = now; hud(now); } }
+  draw(now); requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+function begin(){ $('start').style.display = 'none'; running = true; last = performance.now(); }
+$('go').onclick = async () => {
+  $('go').disabled = true;
+  if (IS_MOBILE){
+    try { await document.documentElement.requestFullscreen(); } catch(e){}
+    try { await screen.orientation.lock('landscape'); } catch(e){}
+  }
+  try { await startCamera(); camOK = true; begin(); }
+  catch(e){
+    $('msg').textContent = 'Câmera indisponível: ' + (e.message || e) + '. Dá para jogar com o mouse ou toque.';
+    $('go').textContent = 'Jogar sem câmera'; $('go').disabled = false; $('go').onclick = begin;
+  }
+};
+</script>
+</body>
+</html>
